@@ -1,7 +1,8 @@
+import json
 import logging
 import requests
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from src.config import OFICIAL_ENTITIES, CRIPTO_EXCHANGES
+from src.config import OFICIAL_ENTITIES, CRIPTO_EXCHANGES, BRIDGE_LIST
 
 logger = logging.getLogger(__name__)
 
@@ -145,3 +146,109 @@ class APIClient:
         except Exception as e:
             logger.error(f"Error fetching Binance tickers: {e}")
         return {}
+
+    def fetch_calculator_prices(self, cripto_keys=None, bridge_keys=None, only_binance_spot=True):
+        """
+        Obtiene manualmente los precios para las calculadoras USDT -> USDC -> USD y USDT -> USD:
+        - Si only_binance_spot=True: consulta todos los pares en Binance Spot (USDTARS, USDCUSDT, USDCUSD, USDTUSD).
+        - Si only_binance_spot=False: consulta el mejor precio en CriptoYa (usdt/ars, usdc/usd, usdt/usd) y USDCUSDT en Binance Spot.
+        """
+        result = {
+            "usdt_ars": None,
+            "usdc_usdt": None,
+            "usdc_usd": None,
+            "usdt_usd": None,
+        }
+
+        if only_binance_spot:
+            try:
+                symbols = json.dumps(["USDTARS", "USDCUSDT", "USDCUSD", "USDTUSD"], separators=(",", ":"))
+                r = self.session.get(
+                    "https://api.binance.com/api/v3/ticker/bookTicker",
+                    params={"symbols": symbols},
+                    timeout=10,
+                )
+                r.raise_for_status()
+                tickers = {t["symbol"]: t for t in r.json() if isinstance(t, dict) and "symbol" in t}
+
+                if "USDTARS" in tickers:
+                    ask = float(tickers["USDTARS"].get("askPrice", 0) or 0)
+                    if ask > 0:
+                        result["usdt_ars"] = {"price": ask, "exchange": "Binance Spot"}
+
+                if "USDCUSDT" in tickers:
+                    ask = float(tickers["USDCUSDT"].get("askPrice", 0) or 0)
+                    if ask > 0:
+                        result["usdc_usdt"] = {"price": ask, "exchange": "Binance Spot"}
+
+                if "USDCUSD" in tickers:
+                    bid = float(tickers["USDCUSD"].get("bidPrice", 0) or 0)
+                    if bid > 0:
+                        result["usdc_usd"] = {"price": bid, "exchange": "Binance Spot"}
+
+                if "USDTUSD" in tickers:
+                    bid = float(tickers["USDTUSD"].get("bidPrice", 0) or 0)
+                    if bid > 0:
+                        result["usdt_usd"] = {"price": bid, "exchange": "Binance Spot"}
+            except Exception as e:
+                logger.error(f"Error fetching calculator prices from Binance Spot: {e}")
+            return result
+
+        active_cripto = cripto_keys if cripto_keys else list(CRIPTO_EXCHANGES.keys())
+        active_bridges = bridge_keys if bridge_keys else list(BRIDGE_LIST.keys())
+
+        # 1. Precio de compra de USDT en ARS (menor ask > 0)
+        try:
+            p_usdt = self.fetch_coin_criptoya(active_cripto, "usdt")
+            valid_usdt = {k: v for k, v in p_usdt.items() if v.get("ask", 0) > 0}
+            if valid_usdt:
+                best_ex = min(valid_usdt, key=lambda x: valid_usdt[x]["ask"])
+                result["usdt_ars"] = {"price": valid_usdt[best_ex]["ask"], "exchange": best_ex}
+        except Exception as e:
+            logger.error(f"Error fetching calculator USDT/ARS: {e}")
+
+        # 2. Tasa USDC/USDT en Binance Spot (askPrice: cuántos USDT cuesta 1 USDC)
+        try:
+            r = self.session.get(
+                "https://api.binance.com/api/v3/ticker/bookTicker",
+                params={"symbol": "USDCUSDT"},
+                timeout=10,
+            )
+            r.raise_for_status()
+            data = r.json()
+            ask_price = float(data.get("askPrice", 0))
+            if ask_price > 0:
+                result["usdc_usdt"] = {"price": ask_price, "exchange": "Binance Spot"}
+        except Exception as e:
+            logger.error(f"Error fetching calculator USDC/USDT: {e}")
+
+        # 3. Paridad USDC/USD y USDT/USD en CriptoYa (mayor totalBid > 0 para vender cripto y recibir USD)
+        for coin, key in [("usdc", "usdc_usd"), ("usdt", "usdt_usd")]:
+            try:
+                r = self.session.get(f"https://criptoya.com/api/{coin}/usd/0.1", timeout=10)
+                r.raise_for_status()
+                data = r.json()
+                candidates = {}
+                for eid, details in data.items():
+                    if not isinstance(details, dict):
+                        continue
+                    bid = float(details.get("totalBid", 0) or 0)
+                    if bid > 0 and eid in active_bridges:
+                        name = BRIDGE_LIST.get(eid, CRIPTO_EXCHANGES.get(eid, eid.capitalize()))
+                        candidates[name] = bid
+                # Fallback a todos los exchanges conocidos si ninguno de los bridges activos devolvió precio
+                if not candidates:
+                    for eid, details in data.items():
+                        if not isinstance(details, dict):
+                            continue
+                        bid = float(details.get("totalBid", 0) or 0)
+                        if bid > 0:
+                            name = BRIDGE_LIST.get(eid, CRIPTO_EXCHANGES.get(eid, eid.capitalize()))
+                            candidates[name] = bid
+                if candidates:
+                    best_ex = max(candidates, key=lambda x: candidates[x])
+                    result[key] = {"price": candidates[best_ex], "exchange": best_ex}
+            except Exception as e:
+                logger.error(f"Error fetching calculator {coin.upper()}/USD: {e}")
+
+        return result

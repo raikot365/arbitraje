@@ -1,6 +1,7 @@
 import os
 import time
 import threading
+import tkinter as tk
 from datetime import datetime
 import customtkinter as ctk
 from PIL import Image, ImageTk
@@ -9,6 +10,9 @@ from src.config import resource_path, get_logo_path, OFICIAL_ENTITIES, CRIPTO_EX
 from src.api_client import APIClient
 from src.analyzer import ArbitrageAnalyzer
 from src.notifier import TelegramNotifier
+from src.calculator_tab import CalculatorTab
+from src.updater import AppUpdater, ChecksumError, UpdateError
+from src.version import APP_NAME, APP_VERSION
 
 class ArbitrageBotGUI(ctk.CTk):
     def __init__(self):
@@ -17,15 +21,20 @@ class ArbitrageBotGUI(ctk.CTk):
         self.api_client = APIClient()
         self.analyzer = ArbitrageAnalyzer()
         self.notifier = TelegramNotifier()
+        self.updater = AppUpdater()
         
         self.is_running = False
         self.proxima_actualizacion = 0
         self._image_cache = {}
+        self._pending_update_info = None
+        self._sidebar_save_after_id = None
+        self._suppress_sidebar_save = False
+        self._config_expanded = True
         
         self.tasas_disponibles = self.api_client.get_initial_tasas()
 
         self.after(0, lambda: self.wm_state('zoomed'))
-        self.title("Monitor de Arbitraje")
+        self.title(f"{APP_NAME} v{APP_VERSION}")
         
         icon_path = resource_path("app_icon.ico")
         if os.path.exists(icon_path):
@@ -53,6 +62,44 @@ class ArbitrageBotGUI(ctk.CTk):
         self.setup_sidebar()
         self.setup_main_area()
 
+        # Quitar el foco de cualquier Entry al hacer click fuera o presionar Escape/Enter
+        self.bind_all("<Button-1>", self._clear_entry_focus_on_click, add="+")
+        self.bind_all("<Escape>", self._clear_entry_focus_on_key, add="+")
+        self.bind_all("<Return>", self._clear_entry_focus_on_key, add="+")
+
+        # Comprobación silenciosa de actualizaciones al iniciar
+        self.after(2000, self._check_updates_background)
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    def _clear_entry_focus_on_click(self, event):
+        widget = event.widget
+        if isinstance(widget, (tk.Entry, tk.Text)):
+            return
+        if isinstance(getattr(widget, "master", None), (ctk.CTkEntry, ctk.CTkTextbox)):
+            return
+        try:
+            focused = self.focus_get()
+            if isinstance(focused, (tk.Entry, tk.Text)):
+                try:
+                    focused.selection_clear()
+                except Exception:
+                    pass
+                widget.winfo_toplevel().focus_set()
+        except Exception:
+            pass
+
+    def _clear_entry_focus_on_key(self, event):
+        try:
+            focused = self.focus_get()
+            if isinstance(focused, tk.Entry):
+                try:
+                    focused.selection_clear()
+                except Exception:
+                    pass
+                focused.winfo_toplevel().focus_set()
+        except Exception:
+            pass
+
     def get_image(self, name, size):
         key = (name, size)
         if key in self._image_cache:
@@ -70,11 +117,13 @@ class ArbitrageBotGUI(ctk.CTk):
         return None
 
     def setup_sidebar(self):
-        self.sidebar = ctk.CTkFrame(self, width=320, corner_radius=0); self.sidebar.grid(row=0, column=0, sticky="nsew")
+        self.sidebar = ctk.CTkFrame(self, width=320, corner_radius=0)
+        self.sidebar.grid(row=0, column=0, sticky="nsew")
+        self.sidebar.grid_propagate(False)
         
         # Header con logo de la aplicación y título
         header_frame = ctk.CTkFrame(self.sidebar, fg_color="transparent")
-        header_frame.pack(pady=15)
+        header_frame.pack(pady=(12, 6))
         
         icon_path = resource_path("app_icon.ico")
         if os.path.exists(icon_path):
@@ -86,22 +135,69 @@ class ArbitrageBotGUI(ctk.CTk):
                 pass
         
         ctk.CTkLabel(header_frame, text="CONFIGURACIÓN", font=ctk.CTkFont(size=18, weight="bold")).pack(side="left")
-        self.threshold_entry = self.create_input_with_presets("Umbral de Alerta (%)", "1.0", [("1%", 1.0), ("2%", 2.0), ("3%", 3.0), ("5%", 5.0)])
-        self.interval_entry = self.create_input_with_presets("Intervalo Consulta (seg)", "30", [("30s", 30), ("1m", 60), ("5m", 300), ("10m", 600)])
-        self.cooldown_entry = self.create_input_with_presets("Cooldown Alertas (seg)", "300", [("5m", 300), ("10m", 600), ("15m", 900), ("30m", 1800)])
+
+        # Footer fijo en la parte inferior (siempre visible sin importar el tamaño de pantalla)
+        footer_frame = ctk.CTkFrame(self.sidebar, fg_color="transparent")
+        footer_frame.pack(side="bottom", fill="x", padx=16, pady=(6, 12))
+        self.btn_toggle = ctk.CTkButton(
+            footer_frame,
+            text="INICIAR BOT",
+            fg_color="#28a745",
+            height=42,
+            command=self.toggle_bot,
+            font=ctk.CTkFont(weight="bold"),
+        )
+        self.btn_toggle.pack(fill="x")
+
+        # Botón desplegable para la sección de configuración general
+        self.btn_config_collapse = ctk.CTkButton(
+            self.sidebar,
+            text="▼ Configuración general",
+            anchor="w",
+            fg_color="#252525",
+            hover_color="#333333",
+            height=28,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=self.toggle_config_panel,
+        )
+        self.btn_config_collapse.pack(fill="x", padx=14, pady=(2, 4))
+
+        # Panel desplegable de configuraciones
+        self.config_panel = ctk.CTkFrame(self.sidebar, fg_color="transparent")
+        self.config_panel.pack(fill="x")
+
+        self.threshold_entry = self.create_input_with_presets("Umbral de Alerta (%)", "1.0", [("1%", 1.0), ("2%", 2.0), ("3%", 3.0), ("5%", 5.0)], parent=self.config_panel)
+        self.interval_entry = self.create_input_with_presets("Intervalo Consulta (seg)", "30", [("30s", 30), ("1m", 60), ("5m", 300), ("10m", 600)], parent=self.config_panel)
+        self.cooldown_entry = self.create_input_with_presets("Cooldown Alertas (seg)", "300", [("5m", 300), ("10m", 600), ("15m", 900), ("30m", 1800)], parent=self.config_panel)
         
-        ctk.CTkLabel(self.sidebar, text="TASA COSTO OPORTUNIDAD", font=ctk.CTkFont(size=13, weight="bold"), text_color="#3BD0C9").pack(pady=(10, 5))
-        self.tasa_selector = ctk.CTkOptionMenu(self.sidebar, values=list(self.tasas_disponibles.keys()), fg_color="#333", button_color="#444")
+        ctk.CTkLabel(self.config_panel, text="TASA COSTO OPORTUNIDAD", font=ctk.CTkFont(size=12, weight="bold"), text_color="#3BD0C9").pack(pady=(6, 2))
+        self.tasa_selector = ctk.CTkOptionMenu(
+            self.config_panel,
+            values=list(self.tasas_disponibles.keys()),
+            fg_color="#333",
+            button_color="#444",
+            command=lambda _: self._save_sidebar_settings(),
+        )
         self.tasa_selector.set("Ninguna (0%)")
-        self.tasa_selector.pack(pady=5, padx=20, fill="x")
+        self.tasa_selector.pack(pady=3, padx=20, fill="x")
 
         self.only_best_var = ctk.BooleanVar(value=True)
-        ctk.CTkCheckBox(self.sidebar, text="Telegram: Solo la más alta", variable=self.only_best_var).pack(pady=10, padx=20, anchor="w")
+        ctk.CTkCheckBox(
+            self.config_panel,
+            text="Telegram: Solo la más alta",
+            variable=self.only_best_var,
+            command=self._save_sidebar_settings,
+        ).pack(pady=(6, 4), padx=20, anchor="w")
         
-        self.btn_config_tg = ctk.CTkButton(self.sidebar, text="⚙️ Configurar Telegram", fg_color="#444", command=self.open_telegram_config)
-        self.btn_config_tg.pack(pady=5, padx=20, fill="x")
+        self.btn_config_tg = ctk.CTkButton(self.config_panel, text="⚙️ Configurar Telegram", fg_color="#444", height=28, command=self.open_telegram_config)
+        self.btn_config_tg.pack(pady=3, padx=20, fill="x")
 
-        self.ex_scroll = ctk.CTkScrollableFrame(self.sidebar, height=200, fg_color="transparent"); self.ex_scroll.pack(fill="both", expand=True, padx=10, pady=5)
+        self.btn_check_update = ctk.CTkButton(self.config_panel, text="🔄 Buscar actualizaciones", fg_color="#333", hover_color="#444", height=28, command=self.open_update_dialog)
+        self.btn_check_update.pack(pady=(2, 4), padx=20, fill="x")
+
+        # Área desplazable de exchanges y entidades (ocupa el espacio restante entre config y botón Iniciar)
+        self.ex_scroll = ctk.CTkScrollableFrame(self.sidebar, height=80, fg_color="transparent")
+        self.ex_scroll.pack(fill="both", expand=True, padx=10, pady=(4, 4))
         self.exchange_vars = {}; self.bridge_vars = {} 
         ctk.CTkLabel(self.ex_scroll, text="--- CRIPTO ---", font=ctk.CTkFont(size=10, slant="italic")).pack()
         self.create_bulk_buttons(self.ex_scroll, "cripto")
@@ -112,9 +208,106 @@ class ArbitrageBotGUI(ctk.CTk):
         ctk.CTkLabel(self.ex_scroll, text="--- PUENTE (USD) ---", font=ctk.CTkFont(size=10, slant="italic"), text_color="#3b8ed0").pack(pady=(15,0))
         self.create_bulk_buttons(self.ex_scroll, "bridge")
         for eid, name in BRIDGE_LIST.items(): self.create_check(eid, name, self.bridge_vars)
-        
-        self.btn_toggle = ctk.CTkButton(self.sidebar, text="INICIAR BOT", fg_color="#28a745", height=45, command=self.toggle_bot, font=ctk.CTkFont(weight="bold"))
-        self.btn_toggle.pack(pady=20, padx=20, fill="x")
+
+        self._load_sidebar_settings()
+
+    def toggle_config_panel(self, save=True):
+        if self._config_expanded:
+            self.config_panel.pack_forget()
+            self.btn_config_collapse.configure(text="▶ Configuración general")
+            self._config_expanded = False
+        else:
+            self.config_panel.pack(fill="x", after=self.btn_config_collapse)
+            self.btn_config_collapse.configure(text="▼ Configuración general")
+            self._config_expanded = True
+        if save:
+            self._save_sidebar_settings()
+
+    def _schedule_sidebar_save(self, *_args):
+        if self._suppress_sidebar_save:
+            return
+        if self._sidebar_save_after_id:
+            try:
+                self.after_cancel(self._sidebar_save_after_id)
+            except Exception:
+                pass
+        self._sidebar_save_after_id = self.after(300, self._save_sidebar_settings)
+
+    def _save_sidebar_settings(self):
+        if self._suppress_sidebar_save:
+            return
+        self._sidebar_save_after_id = None
+        from src.settings import load_settings, save_settings
+        settings = load_settings()
+        settings["sidebar"] = {
+            "threshold": self.threshold_entry.get().strip(),
+            "interval": self.interval_entry.get().strip(),
+            "cooldown": self.cooldown_entry.get().strip(),
+            "tasa": self.tasa_selector.get(),
+            "only_best": bool(self.only_best_var.get()),
+            "config_expanded": bool(self._config_expanded),
+            "exchanges": {k: bool(v.get()) for k, v in self.exchange_vars.items()},
+            "bridges": {k: bool(v.get()) for k, v in self.bridge_vars.items()},
+        }
+        save_settings(settings)
+
+    def _load_sidebar_settings(self):
+        from src.settings import load_settings
+        saved = load_settings().get("sidebar")
+        if not isinstance(saved, dict):
+            return
+
+        self._suppress_sidebar_save = True
+        try:
+            for key, entry in (
+                ("threshold", self.threshold_entry),
+                ("interval", self.interval_entry),
+                ("cooldown", self.cooldown_entry),
+            ):
+                val = saved.get(key)
+                if isinstance(val, str) and val.strip():
+                    entry.delete(0, "end")
+                    entry.insert(0, val.strip())
+
+            saved_tasa = saved.get("tasa")
+            if isinstance(saved_tasa, str):
+                available = list(self.tasas_disponibles.keys())
+                if saved_tasa in available:
+                    self.tasa_selector.set(saved_tasa)
+                else:
+                    # Coincidencia por nombre base si cambió la TNA diaria (ej. "Uala (32%)" -> "Uala (30%)")
+                    prefix = saved_tasa.split(" (")[0]
+                    match = next((k for k in available if k.split(" (")[0] == prefix), None)
+                    if match:
+                        self.tasa_selector.set(match)
+
+            if "only_best" in saved:
+                self.only_best_var.set(bool(saved["only_best"]))
+
+            saved_ex = saved.get("exchanges")
+            if isinstance(saved_ex, dict):
+                for k, var in self.exchange_vars.items():
+                    if k in saved_ex:
+                        var.set(bool(saved_ex[k]))
+
+            saved_br = saved.get("bridges")
+            if isinstance(saved_br, dict):
+                for k, var in self.bridge_vars.items():
+                    if k in saved_br:
+                        var.set(bool(saved_br[k]))
+
+            if saved.get("config_expanded") is False and self._config_expanded:
+                self.toggle_config_panel(save=False)
+        finally:
+            self._suppress_sidebar_save = False
+
+    def _on_close(self):
+        try:
+            self.is_running = False
+            self._save_sidebar_settings()
+        except Exception:
+            pass
+        self.destroy()
 
     def open_telegram_config(self):
         from src.settings import load_settings, save_settings
@@ -154,6 +347,216 @@ class ArbitrageBotGUI(ctk.CTk):
             
         ctk.CTkButton(config_win, text="Guardar", command=save_and_close, fg_color="#28a745").pack(pady=20)
 
+    def _check_updates_background(self):
+        def worker():
+            try:
+                info = self.updater.check_for_updates(timeout=8)
+                if info.get("has_update"):
+                    self._pending_update_info = info
+                    self.after(0, lambda: self._show_update_banner(info))
+            except Exception:
+                pass
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _show_update_banner(self, info):
+        try:
+            ver = info.get("latest_version", "")
+            self.btn_update_banner.configure(text=f"⬆ Actualizar a v{ver}")
+            self.btn_update_banner.pack(side="right", padx=(0, 8), pady=6)
+        except Exception:
+            pass
+
+    def open_update_dialog(self, prefetched_info=None):
+        win = ctk.CTkToplevel(self)
+        win.title(f"Actualizaciones — {APP_NAME}")
+        win.geometry("500x400")
+        win.resizable(False, False)
+        win.grab_set()
+
+        icon_path = resource_path("app_icon.ico")
+        if os.path.exists(icon_path):
+            try:
+                win.after(150, lambda: win.iconbitmap(icon_path))
+            except Exception:
+                pass
+
+        ctk.CTkLabel(
+            win,
+            text=f"{APP_NAME} (actual: v{APP_VERSION})",
+            font=ctk.CTkFont(size=16, weight="bold"),
+        ).pack(pady=(16, 4))
+
+        status_lbl = ctk.CTkLabel(
+            win,
+            text="Buscando actualizaciones en GitHub...",
+            font=ctk.CTkFont(size=12),
+            text_color="#fcd535",
+            wraplength=460,
+        )
+        status_lbl.pack(pady=(4, 8), padx=16)
+
+        notes_box = ctk.CTkTextbox(win, height=160, width=460, fg_color="#111", border_width=1, border_color="#333")
+        notes_box.pack(padx=20, pady=(0, 10))
+        notes_box.insert("1.0", "Consultando la última release publicada...")
+        notes_box.configure(state="disabled")
+
+        progress_bar = ctk.CTkProgressBar(win, width=460)
+        progress_bar.set(0)
+        progress_bar.pack(padx=20, pady=(0, 6))
+
+        detail_lbl = ctk.CTkLabel(win, text="", font=ctk.CTkFont(size=11), text_color="#848e9c", wraplength=460)
+        detail_lbl.pack(padx=20, pady=(0, 10))
+
+        btn_row = ctk.CTkFrame(win, fg_color="transparent")
+        btn_row.pack(fill="x", padx=20, pady=(0, 14))
+
+        btn_install = ctk.CTkButton(
+            btn_row,
+            text="Descargar e instalar",
+            fg_color="#0ecb81",
+            hover_color="#0bb874",
+            text_color="#0b0e11",
+            font=ctk.CTkFont(weight="bold"),
+            state="disabled",
+        )
+        btn_install.pack(side="left", expand=True, fill="x", padx=(0, 8))
+
+        btn_close = ctk.CTkButton(btn_row, text="Cerrar", fg_color="#444", hover_color="#555", command=win.destroy, width=100)
+        btn_close.pack(side="right")
+
+        state = {"info": None, "downloading": False}
+
+        def set_notes(text):
+            notes_box.configure(state="normal")
+            notes_box.delete("1.0", "end")
+            notes_box.insert("1.0", text)
+            notes_box.configure(state="disabled")
+
+        def render_info(info):
+            if not win.winfo_exists():
+                return
+            state["info"] = info
+            latest = info.get("latest_version", APP_VERSION)
+            if info.get("has_update"):
+                size_mb = info.get("installer_size", 0) / (1024 * 1024)
+                size_str = f" ({size_mb:.1f} MB)" if size_mb > 0 else ""
+                status_lbl.configure(
+                    text=f"Nueva versión disponible: v{latest}{size_str}",
+                    text_color="#0ecb81",
+                )
+                notes = info.get("release_notes") or "Sin notas de versión adicionales."
+                set_notes(notes)
+                if info.get("installer_url") and info.get("checksum_url"):
+                    detail_lbl.configure(
+                        text=f"Instalador: {info['installer_name']}  •  Verificación SHA-256 habilitada ✓",
+                        text_color="#848e9c",
+                    )
+                    btn_install.configure(state="normal")
+                else:
+                    detail_lbl.configure(
+                        text="La release no contiene instalador y archivo SHA256SUMS.txt completos.",
+                        text_color="#e74c3c",
+                    )
+            else:
+                status_lbl.configure(
+                    text=f"✓ Ya estás usando la última versión (v{APP_VERSION}).",
+                    text_color="#0ecb81",
+                )
+                set_notes("No hay actualizaciones pendientes.")
+                detail_lbl.configure(text="")
+
+        def start_download():
+            if state["downloading"] or not state["info"]:
+                return
+            state["downloading"] = True
+            btn_install.configure(state="disabled", text="Descargando...")
+            btn_close.configure(state="disabled")
+            progress_bar.set(0)
+
+            def on_progress(done, total):
+                if not win.winfo_exists():
+                    return
+                if total > 0:
+                    ratio = min(1.0, done / total)
+                    pct = int(ratio * 100)
+                    done_mb = done / (1024 * 1024)
+                    tot_mb = total / (1024 * 1024)
+                    win.after(0, lambda r=ratio, p=pct, d=done_mb, t=tot_mb: (
+                        progress_bar.set(r),
+                        detail_lbl.configure(text=f"Descargando: {d:.1f} / {t:.1f} MB ({p}%)", text_color="#eaecef"),
+                    ))
+
+            def on_status(msg):
+                if not win.winfo_exists():
+                    return
+                win.after(0, lambda m=msg: status_lbl.configure(text=m, text_color="#fcd535"))
+
+            def worker():
+                try:
+                    installer_path, verified_hash = self.updater.download_and_verify(
+                        state["info"],
+                        progress_cb=on_progress,
+                        status_cb=on_status,
+                    )
+                    def on_verified():
+                        if not win.winfo_exists():
+                            return
+                        progress_bar.set(1.0)
+                        status_lbl.configure(text="Checksum SHA-256 verificado ✓. Iniciando instalador...", text_color="#0ecb81")
+                        detail_lbl.configure(text=f"SHA-256: {verified_hash[:24]}...", text_color="#0ecb81")
+                        self.is_running = False
+                        try:
+                            self.updater.launch_installer(installer_path)
+                            self.after(700, self.destroy)
+                        except Exception as launch_err:
+                            state["downloading"] = False
+                            status_lbl.configure(text=f"No se pudo iniciar el instalador: {launch_err}", text_color="#e74c3c")
+                            btn_install.configure(state="normal", text="Reintentar")
+                            btn_close.configure(state="normal")
+                    win.after(0, on_verified)
+                except ChecksumError as ce:
+                    def on_cs_err():
+                        if not win.winfo_exists():
+                            return
+                        state["downloading"] = False
+                        status_lbl.configure(text="Error de seguridad: checksum SHA-256 inválido", text_color="#e74c3c")
+                        detail_lbl.configure(text=str(ce), text_color="#e74c3c")
+                        btn_install.configure(state="normal", text="Reintentar")
+                        btn_close.configure(state="normal")
+                    win.after(0, on_cs_err)
+                except UpdateError as ue:
+                    def on_upd_err():
+                        if not win.winfo_exists():
+                            return
+                        state["downloading"] = False
+                        status_lbl.configure(text="Error durante la actualización", text_color="#e74c3c")
+                        detail_lbl.configure(text=str(ue), text_color="#e74c3c")
+                        btn_install.configure(state="normal", text="Reintentar")
+                        btn_close.configure(state="normal")
+                    win.after(0, on_upd_err)
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        btn_install.configure(command=start_download)
+
+        if prefetched_info is not None:
+            render_info(prefetched_info)
+        else:
+            def check_worker():
+                try:
+                    info = self.updater.check_for_updates()
+                    if info.get("has_update"):
+                        self._pending_update_info = info
+                        self.after(0, lambda i=info: self._show_update_banner(i))
+                    win.after(0, lambda i=info: render_info(i))
+                except UpdateError as e:
+                    win.after(0, lambda err=str(e): (
+                        status_lbl.configure(text="No se pudo comprobar actualizaciones", text_color="#e74c3c"),
+                        set_notes(err),
+                    ))
+            threading.Thread(target=check_worker, daemon=True).start()
+
     def create_bulk_buttons(self, parent, group):
         f = ctk.CTkFrame(parent, fg_color="transparent"); f.pack(fill="x", pady=2)
         ctk.CTkButton(f, text="Todos", width=60, height=18, font=ctk.CTkFont(size=9), fg_color="#333", command=lambda: self.toggle_group_vars(group, True)).pack(side="left", padx=(10, 5))
@@ -163,12 +566,19 @@ class ArbitrageBotGUI(ctk.CTk):
         target = self.bridge_vars if group == "bridge" else self.exchange_vars
         for k, v in target.items():
             if group == "bridge" or (group == "oficial" and k.startswith("oficial_")) or (group == "cripto" and not k.startswith("oficial_")): v.set(state)
+        self._save_sidebar_settings()
 
-    def create_input_with_presets(self, label, default, presets):
-        c = ctk.CTkFrame(self.sidebar, fg_color="transparent"); c.pack(fill="x", pady=5); ctk.CTkLabel(c, text=label).pack()
-        e = ctk.CTkEntry(c, justify="center", width=120); e.insert(0, default); e.pack(pady=2)
+    def create_input_with_presets(self, label, default, presets, parent=None):
+        container = parent if parent is not None else self.sidebar
+        c = ctk.CTkFrame(container, fg_color="transparent"); c.pack(fill="x", pady=3); ctk.CTkLabel(c, text=label, font=ctk.CTkFont(size=12)).pack()
+        e = ctk.CTkEntry(c, justify="center", width=120, height=26); e.insert(0, default); e.pack(pady=2)
+        e.bind("<KeyRelease>", self._schedule_sidebar_save)
         p = ctk.CTkFrame(c, fg_color="transparent"); p.pack()
-        for t, v in presets: ctk.CTkButton(p, text=t, width=42, height=22, font=ctk.CTkFont(size=10), fg_color="#333", command=lambda val=v, ent=e: (ent.delete(0, "end"), ent.insert(0, str(val)))).pack(side="left", padx=2)
+        for t, v in presets:
+            ctk.CTkButton(
+                p, text=t, width=42, height=20, font=ctk.CTkFont(size=10), fg_color="#333",
+                command=lambda val=v, ent=e: (ent.delete(0, "end"), ent.insert(0, str(val)), self._save_sidebar_settings())
+            ).pack(side="left", padx=2)
         return e
     
     def create_check(self, internal_id, name, target_dict):
@@ -176,15 +586,41 @@ class ArbitrageBotGUI(ctk.CTk):
         img = self.get_image(name, (20, 20))
         if img:
             ctk.CTkLabel(f, image=img, text="").pack(side="left", padx=5)
-        ctk.CTkCheckBox(f, text=name, variable=var, font=ctk.CTkFont(size=11)).pack(side="left")
+        ctk.CTkCheckBox(f, text=name, variable=var, font=ctk.CTkFont(size=11), command=self._save_sidebar_settings).pack(side="left")
 
     def setup_main_area(self):
         self.status_bar = ctk.CTkFrame(self, height=40, fg_color="#1a1a1a"); self.status_bar.grid(row=0, column=1, sticky="new", padx=10, pady=(10, 0))
         self.status_label = ctk.CTkLabel(self.status_bar, text="Bot detenido.", font=ctk.CTkFont(weight="bold")); self.status_label.pack(side="left", padx=20)
+        self.version_label = ctk.CTkLabel(self.status_bar, text=f"v{APP_VERSION}", font=ctk.CTkFont(size=11), text_color="#888")
+        self.version_label.pack(side="right", padx=15)
+        self.btn_update_banner = ctk.CTkButton(
+            self.status_bar,
+            text="",
+            fg_color="#0ecb81",
+            hover_color="#0bb874",
+            text_color="#0b0e11",
+            font=ctk.CTkFont(size=11, weight="bold"),
+            height=26,
+            corner_radius=8,
+            command=lambda: self.open_update_dialog(self._pending_update_info),
+        )
         self.tabview = ctk.CTkTabview(self, fg_color="#0a0a0a"); self.tabview.grid(row=0, column=1, padx=10, pady=(55, 10), sticky="nsew")
         self.tabs_map = {"USDT": self.tabview.add("USDT (CriptoYa)"), "OFICIAL": self.tabview.add("OFICIAL (ComparaDolar)"), "MIX": self.tabview.add("OFICIAL vs USDT"), "MEP_USDT": self.tabview.add("MEP vs USDT"), "OFICIAL_MEP": self.tabview.add("OFICIAL vs MEP"), "USDT_MEP": self.tabview.add("USDT vs MEP"), "TRIANGULAR": self.tabview.add("TRIANGULAR")}
         self.containers = {k: ctk.CTkScrollableFrame(v, fg_color="transparent") for k, v in self.tabs_map.items()}
         for c in self.containers.values(): c.pack(fill="both", expand=True)
+
+        # Pestaña independiente de calculadoras (actualización manual, fuera del loop automático)
+        self.calc_tab_frame = self.tabview.add("CALCULADORA USD")
+        self.calculator_tab = CalculatorTab(
+            self.calc_tab_frame,
+            self.api_client,
+            self._get_active_calculator_keys,
+        )
+
+    def _get_active_calculator_keys(self):
+        cripto_keys = [k for k, v in self.exchange_vars.items() if v.get() and not k.startswith("oficial_")]
+        bridge_keys = [k for k, v in self.bridge_vars.items() if v.get()]
+        return cripto_keys, bridge_keys
 
     def toggle_bot(self):
         if not self.is_running:

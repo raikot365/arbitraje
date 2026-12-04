@@ -5,11 +5,22 @@ import logging
 
 logger = logging.getLogger(__name__)
 
-if getattr(sys, 'frozen', False):
-    BASE_DIR = os.path.dirname(sys.executable)
-else:
-    BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
+def get_data_dir():
+    """
+    Devuelve el directorio persistente de datos del usuario:
+    - Ejecutable instalado (frozen): %APPDATA%\\MonitorDeArbitraje (evita PermissionError en Program Files y conserva config al actualizar)
+    - Modo desarrollo: raíz del proyecto
+    """
+    if getattr(sys, "frozen", False):
+        appdata = os.getenv("APPDATA") or os.path.expanduser("~")
+        data_dir = os.path.join(appdata, "MonitorDeArbitraje")
+        os.makedirs(data_dir, exist_ok=True)
+        return data_dir
+    return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+BASE_DIR = get_data_dir()
 CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
 
 def load_settings():

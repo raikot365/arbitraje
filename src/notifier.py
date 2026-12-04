@@ -14,11 +14,18 @@ class TelegramNotifier:
         self.reload_config()
 
     def reload_config(self):
+        import sys
         from src.settings import BASE_DIR
-        env_path = os.path.join(BASE_DIR, ".env")
-        if os.path.exists(env_path):
-            load_dotenv(dotenv_path=env_path)
-        else:
+        candidates = [os.path.join(BASE_DIR, ".env")]
+        if getattr(sys, "frozen", False):
+            candidates.append(os.path.join(os.path.dirname(sys.executable), ".env"))
+        loaded = False
+        for env_path in candidates:
+            if os.path.exists(env_path):
+                load_dotenv(dotenv_path=env_path)
+                loaded = True
+                break
+        if not loaded:
             load_dotenv()
         settings = load_settings()
         self.telegram_token = settings.get("telegram_token") or os.getenv("TELEGRAM_TOKEN")
