@@ -31,7 +31,9 @@ jobs:
           if ($env:GITHUB_REF_TYPE -eq "tag") {
             $ver = $env:GITHUB_REF_NAME -replace '^v', ''
             # Asegura que el binario compilado reporte exactamente la versión del tag
-            python -c "from pathlib import Path; import re; p = Path('src/version.py'); p.write_text(re.sub(r'APP_VERSION\s*=\s*\"[^\"]+\"', 'APP_VERSION = \"$ver\"', p.read_text(encoding='utf-8')), encoding='utf-8')"
+            $content = Get-Content -Path "src/version.py" -Raw -Encoding UTF8
+            $updated = $content -replace 'APP_VERSION\s*=\s*"[^"]+"', "APP_VERSION = `"$ver`""
+            Set-Content -Path "src/version.py" -Value $updated -Encoding UTF8 -NoNewline
           } else {
             $ver = python -c "from src.version import APP_VERSION; print(APP_VERSION)"
           }
